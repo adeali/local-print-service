@@ -11,8 +11,30 @@ const execFileAsync = promisify(execFile);
 
 const app = express();
 const PORT = Number(process.env.PORT) || 5001;
-const ALLOWED_ORIGINS = new Set(['https://rsudpb.com']);
+const ALLOWED_ORIGINS = new Set([
+    'https://rsudpb.com',
+    'http://rsudpb.com',
+    'http://localhost:4200',
+    'http://127.0.0.1:4200'
+]);
 const PRINT_URL_BASE = 'https://rsudpb.com/';
+
+function isOriginAllowed(origin) {
+    if (!origin) return true;
+    if (ALLOWED_ORIGINS.has(origin)) return true;
+    try {
+        const parsed = new URL(origin);
+        if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+            return true;
+        }
+        if (parsed.hostname === 'rsudpb.com' || parsed.hostname.endsWith('.rsudpb.com')) {
+            return true;
+        }
+    } catch {
+        return false;
+    }
+    return false;
+}
 
 function normalizePrintUrl(value) {
     if (typeof value !== 'string' || !value.trim()) {
@@ -53,16 +75,18 @@ async function getAvailablePrinters() {
     return ptp.getPrinters();
 }
 
-async function printPdf(pdfPath, printerName) {
+async function printPdf(pdfPath, printerName, orientation = 'portrait') {
     if (process.platform === 'darwin') {
         const args = [];
         if (printerName) args.push('-d', printerName);
+        if (orientation) args.push('-o', `orientation-requested=${orientation === 'landscape' ? 4 : 3}`);
         args.push(pdfPath);
         return execFileAsync('/usr/bin/lp', args);
     }
 
     const options = {};
     if (printerName) options.printer = printerName;
+    if (orientation) options.orientation = orientation;
     return ptp.print(pdfPath, options);
 }
 
@@ -166,15 +190,25 @@ app.use((req, res, next) => {
     next();
 });
 
-// Allow same-machine CLI requests, and browser requests from the HIS site only.
+// Allow same-machine CLI requests, and browser requests from allowed origins.
 app.use((req, res, next) => {
     const origin = req.get('origin');
-    if (origin && !ALLOWED_ORIGINS.has(origin)) {
+    if (origin && !isOriginAllowed(origin)) {
         return res.status(403).json({ success: false, message: 'Origin tidak diizinkan.' });
     }
     next();
 });
-app.use(cors({ origin: [...ALLOWED_ORIGINS], methods: ['GET', 'POST', 'OPTIONS'], allowedHeaders: ['Content-Type'] }));
+app.use(cors({
+    origin: (origin, callback) => {
+        if (!origin || isOriginAllowed(origin)) {
+            callback(null, true);
+        } else {
+            callback(new Error('Origin tidak diizinkan.'));
+        }
+    },
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type']
+}));
 app.use(express.json());
 
 app.get('/health', (req, res) => {
@@ -195,14 +229,14 @@ app.get('/printers', async (req, res) => {
 
 // Print URL or HTML
 app.post('/print', async (req, res) => {
-    const { url, html, printerName } = req.body;
+    const { url, html, printerName, orientation = 'portrait' } = req.body;
 
     if (!url && !html) {
         return res.status(400).json({ success: false, message: 'Harap sediakan url atau html untuk dicetak.' });
     }
 
     try {
-        console.log(`Menyiapkan dokumen untuk printer: ${printerName || 'Default Printer'}`);
+        console.log(`Menyiapkan dokumen untuk printer: ${printerName || 'Default Printer'} (orientasi: ${orientation})`);
         const targetUrl = url ? normalizePrintUrl(url) : null;
 
         const browser = await puppeteer.launch(getBrowserLaunchOptions());
@@ -218,14 +252,20 @@ app.post('/print', async (req, res) => {
             await page.setContent(html, { waitUntil: 'networkidle0' });
         }
 
-        // Generate PDF sementara
+        // Generate PDF sementara (utamakan ukuran CSS @page jika didefinisikan pada dokumen cetak)
         const tempPdfPath = path.join(__dirname, `temp_print_${Date.now()}.pdf`);
-        await page.pdf({ path: tempPdfPath, format: 'A4' });
+        await page.pdf({
+            path: tempPdfPath,
+            format: 'A4',
+            preferCSSPageSize: true,
+            printBackground: true,
+            landscape: orientation === 'landscape'
+        });
 
         await browser.close();
 
         // Kirim ke printer menggunakan CUPS di macOS, atau pdf-to-printer di Windows.
-        const printResult = await printPdf(tempPdfPath, printerName);
+        const printResult = await printPdf(tempPdfPath, printerName, orientation);
         if (printResult?.stdout) console.log(`Print queue: ${printResult.stdout.trim()}`);
 
         // Hapus file sementara setelah diprint
