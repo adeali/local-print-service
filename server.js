@@ -75,7 +75,7 @@ async function getAvailablePrinters() {
     return ptp.getPrinters();
 }
 
-async function printPdf(pdfPath, printerName, orientation = 'portrait') {
+async function printPdf(pdfPath, printerName, orientation) {
     if (process.platform === 'darwin') {
         const args = [];
         if (printerName) args.push('-d', printerName);
@@ -229,14 +229,14 @@ app.get('/printers', async (req, res) => {
 
 // Print URL or HTML
 app.post('/print', async (req, res) => {
-    const { url, html, printerName, orientation = 'portrait' } = req.body;
+    const { url, html, printerName, orientation } = req.body;
 
     if (!url && !html) {
         return res.status(400).json({ success: false, message: 'Harap sediakan url atau html untuk dicetak.' });
     }
 
     try {
-        console.log(`Menyiapkan dokumen untuk printer: ${printerName || 'Default Printer'} (orientasi: ${orientation})`);
+        console.log(`Menyiapkan dokumen untuk printer: ${printerName || 'Default Printer'}${orientation ? ' (orientasi: ' + orientation + ')' : ''}`);
         const targetUrl = url ? normalizePrintUrl(url) : null;
 
         const browser = await puppeteer.launch(getBrowserLaunchOptions());
@@ -254,18 +254,38 @@ app.post('/print', async (req, res) => {
 
         // Generate PDF sementara (utamakan ukuran CSS @page jika didefinisikan pada dokumen cetak)
         const tempPdfPath = path.join(__dirname, `temp_print_${Date.now()}.pdf`);
-        await page.pdf({
+        const pdfOptions = {
             path: tempPdfPath,
             format: 'A4',
             preferCSSPageSize: true,
-            printBackground: true,
-            landscape: orientation === 'landscape'
-        });
+            printBackground: true
+        };
+        if (orientation) {
+            pdfOptions.landscape = orientation === 'landscape';
+        }
+        await page.pdf(pdfOptions);
 
         await browser.close();
 
+        // Deteksi orientasi otomatis dari PDF jika tidak ditentukan
+        let effectiveOrientation = orientation;
+        if (!effectiveOrientation) {
+            try {
+                const pdfContent = fs.readFileSync(tempPdfPath, 'latin1');
+                const mb = pdfContent.match(/\/MediaBox\s*\[\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\]/);
+                if (mb) {
+                    const width = parseFloat(mb[3]) - parseFloat(mb[1]);
+                    const height = parseFloat(mb[4]) - parseFloat(mb[2]);
+                    effectiveOrientation = width > height ? 'landscape' : 'portrait';
+                    console.log(`Deteksi otomatis orientasi dokumen: ${effectiveOrientation} (${width.toFixed(1)} x ${height.toFixed(1)} pt)`);
+                }
+            } catch (err) {
+                console.warn('Gagal mendeteksi orientasi PDF:', err.message);
+            }
+        }
+
         // Kirim ke printer menggunakan CUPS di macOS, atau pdf-to-printer di Windows.
-        const printResult = await printPdf(tempPdfPath, printerName, orientation);
+        const printResult = await printPdf(tempPdfPath, printerName, effectiveOrientation);
         if (printResult?.stdout) console.log(`Print queue: ${printResult.stdout.trim()}`);
 
         // Hapus file sementara setelah diprint
