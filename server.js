@@ -14,8 +14,14 @@ const PORT = Number(process.env.PORT) || 5001;
 const ALLOWED_ORIGINS = new Set([
     'https://rsudpb.com',
     'http://rsudpb.com',
+    'https://www.rsudpb.com',
+    'http://www.rsudpb.com',
+    'http://localhost',
     'http://localhost:4200',
-    'http://127.0.0.1:4200'
+    'http://127.0.0.1',
+    'http://127.0.0.1:4200',
+    'https://192.168.18.50',
+    'http://192.168.18.50'
 ]);
 const PRINT_URL_BASE = 'https://rsudpb.com/';
 
@@ -28,6 +34,9 @@ function isOriginAllowed(origin) {
             return true;
         }
         if (parsed.hostname === 'rsudpb.com' || parsed.hostname.endsWith('.rsudpb.com')) {
+            return true;
+        }
+        if (parsed.hostname === '192.168.18.50' || parsed.hostname.endsWith('192.168.18.50')) {
             return true;
         }
     } catch {
@@ -70,6 +79,43 @@ async function getAvailablePrinters() {
             .map((line) => line.match(/^printer (\S+)\s/))
             .filter(Boolean)
             .map((match) => ({ deviceId: match[1], name: match[1], paperSizes: [] }));
+    }
+
+    if (process.platform === 'win32') {
+        try {
+            const script = [
+                '$printers = @(Get-CimInstance Win32_Printer -ErrorAction SilentlyContinue);',
+                'if (!$printers) { $printers = @(Get-WmiObject Win32_Printer -ErrorAction SilentlyContinue) };',
+                '$result = @($printers | ForEach-Object {',
+                '  [PSCustomObject]@{',
+                '    deviceId = $_.DeviceID;',
+                '    name = $_.Name;',
+                '    paperSizes = @($_.PrinterPaperNames)',
+                '  }',
+                '});',
+                'ConvertTo-Json -InputObject $result -Compress'
+            ].join(' ');
+
+            const { stdout } = await execFileAsync('powershell.exe', [
+                '-NoProfile',
+                '-NonInteractive',
+                '-Command',
+                script
+            ]);
+
+            if (stdout && stdout.trim()) {
+                const parsed = JSON.parse(stdout.trim());
+                const list = Array.isArray(parsed) ? parsed : [parsed];
+                return list.map((p) => ({
+                    deviceId: p.deviceId || p.name || '',
+                    name: p.name || p.deviceId || '',
+                    paperSizes: Array.isArray(p.paperSizes) ? p.paperSizes : (p.paperSizes ? [p.paperSizes] : [])
+                }));
+            }
+            return [];
+        } catch (pwError) {
+            console.warn('PowerShell printer query gagal, mencoba fallback ptp:', pwError.message);
+        }
     }
 
     return ptp.getPrinters();
@@ -284,6 +330,21 @@ app.post('/print', async (req, res) => {
             }
         }
 
+        // Deteksi apakah printer yang dipilih adalah virtual PDF printer (misal: Microsoft Print to PDF)
+        if (printerName && printerName.toLowerCase().includes('print to pdf')) {
+            const desktopDir = path.join(process.env.USERPROFILE || process.env.HOME || '', 'Desktop');
+            const testFileName = `Hasil_Cetak_ODD_${Date.now()}.pdf`;
+            const destPath = path.join(desktopDir, testFileName);
+            fs.copyFileSync(tempPdfPath, destPath);
+            console.log(`[Uji Coba] Dokumen berhasil disimpan ke Desktop: ${destPath}`);
+            setTimeout(() => {
+                if (fs.existsSync(tempPdfPath)) {
+                    fs.unlinkSync(tempPdfPath);
+                }
+            }, 3000);
+            return res.json({ success: true, message: `Berhasil disimpan ke Desktop (${testFileName}) untuk pengujian.` });
+        }
+
         // Kirim ke printer menggunakan CUPS di macOS, atau pdf-to-printer di Windows.
         const printResult = await printPdf(tempPdfPath, printerName, effectiveOrientation);
         if (printResult?.stdout) console.log(`Print queue: ${printResult.stdout.trim()}`);
@@ -318,3 +379,15 @@ server.on('error', (error) => {
     console.error('Gagal menjalankan Local Print Service:', error);
     process.exit(1);
 });
+
+// Kompatibilitas: jika berjalan di port 5001, dengarkan juga di 5000 jika belum terpakai
+if (PORT === 5001) {
+    try {
+        const fallbackServer = app.listen(5000, () => {
+            console.log('Kompatibilitas: Service juga aktif di http://localhost:5000');
+        });
+        fallbackServer.on('error', () => {
+            // Abaikan jika port 5000 sedang dipakai proses lain
+        });
+    } catch { }
+}
