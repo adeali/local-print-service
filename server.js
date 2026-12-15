@@ -16,36 +16,215 @@ const ALLOWED_ORIGINS = new Set([
     'http://rsudpb.com',
     'https://www.rsudpb.com',
     'http://www.rsudpb.com',
+    'https://rsudbalangan.com',
+    'http://rsudbalangan.com',
+    'https://www.rsudbalangan.com',
+    'http://www.rsudbalangan.com',
     'http://localhost',
     'http://localhost:4200',
     'http://127.0.0.1',
     'http://127.0.0.1:4200',
     'https://192.168.18.50',
-    'http://192.168.18.50'
+    'http://192.168.18.50',
+    'https://10.10.0.3',
+    'http://10.10.0.3'
 ]);
+const ALLOWED_EXACT_HOSTNAMES = new Set([
+    'localhost',
+    '127.0.0.1',
+    '192.168.18.50',
+    '10.10.0.3'
+]);
+const ALLOWED_DOMAINS = [
+    'rsudpb.com',
+    'rsudbalangan.com'
+];
 const PRINT_URL_BASE = 'https://rsudpb.com/';
+const DEFAULT_CONFIG_DIR = process.platform === 'win32' ? 'C:\\his-printer' : path.join(__dirname, 'config');
+const CONFIG_FILE = process.env.PRINTER_CONFIG_FILE || path.join(DEFAULT_CONFIG_DIR, 'setting-printer.txt');
+const FALLBACK_CONFIG_FILE = path.join(__dirname, 'setting-printer.txt');
+const PRINTER_PURPOSES = ['bukti_pendaftaran', 'etiket', 'kwitansi', 'default'];
+
+function normalizePrintersMap(input) {
+    const src = input && typeof input === 'object' ? input : {};
+    return {
+        bukti_pendaftaran: String(src.bukti_pendaftaran || '').trim(),
+        etiket: String(src.etiket || '').trim(),
+        kwitansi: String(src.kwitansi || '').trim(),
+        default: String(src.default || '').trim()
+    };
+}
+
+function getEffectivePrinterName(config, purpose = 'bukti_pendaftaran') {
+    const printers = normalizePrintersMap(config?.printers);
+    if (purpose && printers[purpose]) {
+        return printers[purpose];
+    }
+    return printers.default || printers.bukti_pendaftaran || String(config?.printerName || '').trim() || '';
+}
+
+function buildConfigResponse(rawConfig, configPath) {
+    const printers = normalizePrintersMap(rawConfig?.printers);
+    const autoPrint = rawConfig?.autoPrint !== false;
+    return {
+        printerName: printers.bukti_pendaftaran || printers.default || '',
+        autoPrint,
+        printers,
+        configPath
+    };
+}
+
+function parsePrinterConfig(rawText) {
+    const printers = normalizePrintersMap({});
+    let legacyPrinterName = '';
+    let autoPrint = true;
+
+    if (rawText && typeof rawText === 'string') {
+        for (const line of rawText.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) {
+                continue;
+            }
+            const eqIdx = trimmed.indexOf('=');
+            if (eqIdx === -1) {
+                continue;
+            }
+            const key = trimmed.slice(0, eqIdx).trim().toUpperCase();
+            const val = trimmed.slice(eqIdx + 1).trim();
+            if (key === 'PRINTER_BUKTI_PENDAFTARAN') {
+                printers.bukti_pendaftaran = val;
+            } else if (key === 'PRINTER_ETIKET') {
+                printers.etiket = val;
+            } else if (key === 'PRINTER_KWITANSI') {
+                printers.kwitansi = val;
+            } else if (key === 'PRINTER_DEFAULT') {
+                printers.default = val;
+            } else if (key === 'PRINTER_NAME') {
+                legacyPrinterName = val;
+            } else if (key === 'AUTO_PRINT') {
+                autoPrint = !['false', '0', 'no', 'off'].includes(val.toLowerCase());
+            }
+        }
+    }
+
+    if (!printers.bukti_pendaftaran && !printers.default && legacyPrinterName) {
+        printers.bukti_pendaftaran = legacyPrinterName;
+    }
+
+    return {
+        printerName: printers.bukti_pendaftaran || printers.default || '',
+        autoPrint,
+        printers
+    };
+}
+
+function serializePrinterConfig(config) {
+    const printers = normalizePrintersMap(config?.printers);
+    const lines = [
+        '# Pengaturan Printer HIS Local Print Service (dapat diedit langsung dengan Notepad)',
+        '# Isi nama printer persis seperti di Windows, atau kosongkan untuk memakai printer default',
+        `PRINTER_BUKTI_PENDAFTARAN=${printers.bukti_pendaftaran}`,
+        `PRINTER_ETIKET=${printers.etiket}`,
+        `PRINTER_KWITANSI=${printers.kwitansi}`,
+        `PRINTER_DEFAULT=${printers.default}`,
+        `AUTO_PRINT=${config?.autoPrint === false ? 'false' : 'true'}`,
+        ''
+    ];
+    return lines.join('\r\n');
+}
+
+function resolveWritableConfigPath() {
+    for (const candidate of [CONFIG_FILE, FALLBACK_CONFIG_FILE]) {
+        try {
+            const dir = path.dirname(candidate);
+            if (!fs.existsSync(dir)) {
+                fs.mkdirSync(dir, { recursive: true });
+            }
+            if (!fs.existsSync(candidate)) {
+                fs.writeFileSync(candidate, serializePrinterConfig({ printers: {}, autoPrint: true }), 'utf8');
+            }
+            return candidate;
+        } catch {
+            // Coba lokasi cadangan bila tidak punya izin tulis
+        }
+    }
+    return CONFIG_FILE;
+}
+
+function readPrinterConfig() {
+    const targetPath = resolveWritableConfigPath();
+    try {
+        const raw = fs.readFileSync(targetPath, 'utf8');
+        return buildConfigResponse(parsePrinterConfig(raw), targetPath);
+    } catch {
+        return buildConfigResponse({ printers: {}, autoPrint: true }, targetPath);
+    }
+}
+
+function writePrinterConfig(partial) {
+    const current = readPrinterConfig();
+    const nextPrinters = normalizePrintersMap(current.printers);
+
+    if (partial?.printers && typeof partial.printers === 'object') {
+        for (const key of PRINTER_PURPOSES) {
+            if (partial.printers[key] !== undefined) {
+                nextPrinters[key] = String(partial.printers[key] || '').trim();
+            }
+        }
+    }
+
+    const requestedPurpose = typeof partial?.purpose === 'string' ? partial.purpose.trim().toLowerCase() : '';
+    if (requestedPurpose && PRINTER_PURPOSES.includes(requestedPurpose) && partial?.printerName !== undefined) {
+        nextPrinters[requestedPurpose] = String(partial.printerName || '').trim();
+    } else if (!partial?.printers && partial?.printerName !== undefined) {
+        nextPrinters.bukti_pendaftaran = String(partial.printerName || '').trim();
+    }
+
+    const next = {
+        printers: nextPrinters,
+        autoPrint: partial?.autoPrint !== undefined ? Boolean(partial.autoPrint) : current.autoPrint
+    };
+    const targetPath = resolveWritableConfigPath();
+    fs.writeFileSync(targetPath, serializePrinterConfig(next), 'utf8');
+    return buildConfigResponse(next, targetPath);
+}
 
 function isOriginAllowed(origin) {
     if (!origin) return true;
     if (ALLOWED_ORIGINS.has(origin)) return true;
     try {
         const parsed = new URL(origin);
-        if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+        if (!['http:', 'https:'].includes(parsed.protocol)) {
+            return false;
+        }
+        if (ALLOWED_EXACT_HOSTNAMES.has(parsed.hostname)) {
             return true;
         }
-        if (parsed.hostname === 'rsudpb.com' || parsed.hostname.endsWith('.rsudpb.com')) {
-            return true;
-        }
-        if (parsed.hostname === '192.168.18.50' || parsed.hostname.endsWith('192.168.18.50')) {
-            return true;
-        }
+        return ALLOWED_DOMAINS.some(
+            (domain) => parsed.hostname === domain || parsed.hostname.endsWith(`.${domain}`)
+        );
     } catch {
         return false;
     }
-    return false;
 }
 
-function normalizePrintUrl(value) {
+function getPrintUrlBase(requestOrigin) {
+    if (!requestOrigin) return PRINT_URL_BASE;
+    try {
+        const parsed = new URL(requestOrigin);
+        if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+            return PRINT_URL_BASE;
+        }
+        if (isOriginAllowed(requestOrigin)) {
+            return `${parsed.origin}/`;
+        }
+    } catch {
+        return PRINT_URL_BASE;
+    }
+    return PRINT_URL_BASE;
+}
+
+function normalizePrintUrl(value, requestOrigin) {
     if (typeof value !== 'string' || !value.trim()) {
         const error = new Error('URL cetak harus berupa teks URL yang tidak kosong.');
         error.statusCode = 400;
@@ -54,8 +233,8 @@ function normalizePrintUrl(value) {
 
     let parsedUrl;
     try {
-        // Relative paths from the HIS page are resolved against rsudpb.com.
-        parsedUrl = new URL(value.trim(), PRINT_URL_BASE);
+        // Relative paths from the HIS page are resolved against the caller origin (or PRINT_URL_BASE fallback).
+        parsedUrl = new URL(value.trim(), getPrintUrlBase(requestOrigin));
     } catch {
         const error = new Error('URL cetak tidak valid. Kirim URL penuh atau path relatif, misalnya /laporan/cetak?id=123.');
         error.statusCode = 400;
@@ -261,11 +440,34 @@ app.get('/health', (req, res) => {
     res.json({ success: true, service: 'local-print-service' });
 });
 
+app.get('/config', (req, res) => {
+    try {
+        const config = readPrinterConfig();
+        res.json({ success: true, config });
+    } catch (error) {
+        res.locals.errorMessage = error.message;
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/config', (req, res) => {
+    try {
+        const { printerName, purpose, printers, autoPrint } = req.body || {};
+        const config = writePrinterConfig({ printerName, purpose, printers, autoPrint });
+        console.log(`Pengaturan printer disimpan ke ${config.configPath}: ${JSON.stringify(config.printers)} AUTO_PRINT=${config.autoPrint}`);
+        res.json({ success: true, config });
+    } catch (error) {
+        res.locals.errorMessage = error.message;
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
 // Get list of printers
 app.get('/printers', async (req, res) => {
     try {
         const printers = await getAvailablePrinters();
-        res.json({ success: true, printers });
+        const config = readPrinterConfig();
+        res.json({ success: true, printers, config });
     } catch (error) {
         res.locals.errorMessage = error.message;
         console.error('Get printers Error:', error.stack || error);
@@ -275,31 +477,71 @@ app.get('/printers', async (req, res) => {
 
 // Print URL or HTML
 app.post('/print', async (req, res) => {
-    const { url, html, printerName, orientation } = req.body;
+    const { url, html, printerName, orientation, purpose } = req.body;
+    const requestedPurpose = typeof purpose === 'string' && purpose.trim()
+        ? purpose.trim().toLowerCase()
+        : 'bukti_pendaftaran';
+    const effectivePrinterName = (typeof printerName === 'string' && printerName.trim())
+        ? printerName.trim()
+        : getEffectivePrinterName(readPrinterConfig(), requestedPurpose);
 
     if (!url && !html) {
         return res.status(400).json({ success: false, message: 'Harap sediakan url atau html untuk dicetak.' });
     }
 
-    try {
-        console.log(`Menyiapkan dokumen untuk printer: ${printerName || 'Default Printer'}${orientation ? ' (orientasi: ' + orientation + ')' : ''}`);
-        const targetUrl = url ? normalizePrintUrl(url) : null;
+    let browser = null;
+    let tempPdfPath = null;
+    let isPrintedOrSaved = false;
 
-        const browser = await puppeteer.launch(getBrowserLaunchOptions());
+    try {
+        console.log(`Menyiapkan dokumen untuk printer: ${effectivePrinterName || 'Default Printer'}${orientation ? ' (orientasi: ' + orientation + ')' : ''}`);
+        const targetUrl = url ? normalizePrintUrl(url, req.get('origin')) : null;
+
+        browser = await puppeteer.launch(getBrowserLaunchOptions());
         console.log(`Browser siap: ${await browser.version()}`);
         const page = await browser.newPage();
+
+        // 1. Tangani popup/dialog agar tidak membekukan proses headless browser
+        page.on('dialog', async (dialog) => {
+            console.log(`[Puppeteer] Dialog "${dialog.message()}" (${dialog.type()}) ditolak otomatis.`);
+            await dialog.dismiss().catch(() => {});
+        });
+
+        // 2. Nonaktifkan window.print() dan window.close() di halaman agar tidak
+        //    memicu status "Page is already being printed" saat page.pdf() dipanggil.
+        await page.evaluateOnNewDocument(() => {
+            window.print = () => {
+                console.log('[Puppeteer] window.print() dipanggil oleh halaman dan diabaikan.');
+            };
+            window.close = () => {
+                console.log('[Puppeteer] window.close() dipanggil oleh halaman dan diabaikan.');
+            };
+        });
 
         if (targetUrl) {
             // Jika dikirimkan URL (misal URL Laporan)
             console.log(`Membuka halaman untuk dicetak: ${new URL(targetUrl).origin}`);
             await page.goto(targetUrl, { waitUntil: 'networkidle0' });
         } else {
-            // Jika dikirimkan raw HTML
-            await page.setContent(html, { waitUntil: 'networkidle0' });
+            // Jika dikirimkan raw HTML, sisipkan juga script pencegah window.print() inline
+            let contentToSet = html;
+            const disablePrintScript = '<script>window.print=function(){};window.close=function(){};</script>';
+            if (/<head[^>]*>/i.test(contentToSet)) {
+                contentToSet = contentToSet.replace(/<head[^>]*>/i, `$&${disablePrintScript}`);
+            } else {
+                contentToSet = disablePrintScript + contentToSet;
+            }
+            await page.setContent(contentToSet, { waitUntil: 'networkidle0' });
         }
 
+        // Tunggu hingga font selesai dimuat jika didukung
+        try {
+            await page.evaluateHandle('document.fonts.ready');
+        } catch {}
+
         // Generate PDF sementara (utamakan ukuran CSS @page jika didefinisikan pada dokumen cetak)
-        const tempPdfPath = path.join(__dirname, `temp_print_${Date.now()}.pdf`);
+        const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        tempPdfPath = path.join(__dirname, `temp_print_${uniqueSuffix}.pdf`);
         const pdfOptions = {
             path: tempPdfPath,
             format: 'A4',
@@ -311,7 +553,9 @@ app.post('/print', async (req, res) => {
         }
         await page.pdf(pdfOptions);
 
+        // Selalu tutup browser segera setelah PDF selesai dibuat
         await browser.close();
+        browser = null;
 
         // Deteksi orientasi otomatis dari PDF jika tidak ditentukan
         let effectiveOrientation = orientation;
@@ -331,12 +575,13 @@ app.post('/print', async (req, res) => {
         }
 
         // Deteksi apakah printer yang dipilih adalah virtual PDF printer (misal: Microsoft Print to PDF)
-        if (printerName && printerName.toLowerCase().includes('print to pdf')) {
+        if (effectivePrinterName && effectivePrinterName.toLowerCase().includes('print to pdf')) {
             const desktopDir = path.join(process.env.USERPROFILE || process.env.HOME || '', 'Desktop');
             const testFileName = `Hasil_Cetak_ODD_${Date.now()}.pdf`;
             const destPath = path.join(desktopDir, testFileName);
             fs.copyFileSync(tempPdfPath, destPath);
             console.log(`[Uji Coba] Dokumen berhasil disimpan ke Desktop: ${destPath}`);
+            isPrintedOrSaved = true;
             setTimeout(() => {
                 if (fs.existsSync(tempPdfPath)) {
                     fs.unlinkSync(tempPdfPath);
@@ -346,8 +591,9 @@ app.post('/print', async (req, res) => {
         }
 
         // Kirim ke printer menggunakan CUPS di macOS, atau pdf-to-printer di Windows.
-        const printResult = await printPdf(tempPdfPath, printerName, effectiveOrientation);
+        const printResult = await printPdf(tempPdfPath, effectivePrinterName, effectiveOrientation);
         if (printResult?.stdout) console.log(`Print queue: ${printResult.stdout.trim()}`);
+        isPrintedOrSaved = true;
 
         // Hapus file sementara setelah diprint
         setTimeout(() => {
@@ -361,7 +607,24 @@ app.post('/print', async (req, res) => {
     } catch (error) {
         res.locals.errorMessage = error.message;
         console.error('Print Error:', error);
+
+        // Hapus file sementara jika gagal mencetak
+        if (!isPrintedOrSaved && tempPdfPath && fs.existsSync(tempPdfPath)) {
+            try {
+                fs.unlinkSync(tempPdfPath);
+            } catch {}
+        }
+
         res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    } finally {
+        // Pastikan proses browser selalu ditutup jika masih terbuka karena error
+        if (browser) {
+            try {
+                await browser.close();
+            } catch (closeErr) {
+                console.warn('Gagal menutup browser saat cleanup:', closeErr.message);
+            }
+        }
     }
 });
 
