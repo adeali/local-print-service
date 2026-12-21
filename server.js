@@ -300,7 +300,225 @@ async function getAvailablePrinters() {
     return ptp.getPrinters();
 }
 
-async function printPdf(pdfPath, printerName, orientation) {
+function isThermalReceiptPrinter(printerName) {
+    if (!printerName) return false;
+    return /tm-?t|receipt|thermal|pos-?\d|t82|t88|58mm|80mm/i.test(printerName);
+}
+
+const printerHeightCache = new Map();
+
+async function getPrinterPaperHeightMm(printerName) {
+    if (!printerName || process.platform !== 'win32') return null;
+    if (printerHeightCache.has(printerName)) {
+        return printerHeightCache.get(printerName);
+    }
+    try {
+        const escaped = printerName.replace(/'/g, "''");
+        const script = `(Get-PrintConfiguration -PrinterName '${escaped}' -ErrorAction Stop).PrintTicketXML`;
+        const { stdout } = await execFileAsync('powershell.exe', [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            script
+        ]);
+        const match = stdout.match(/MediaSizeHeight[\s\S]*?<psf:Value[^>]*>(\d+)<\/psf:Value>/i);
+        if (match) {
+            const heightMm = Number(match[1]) / 1000;
+            if (Number.isFinite(heightMm) && heightMm > 50) {
+                printerHeightCache.set(printerName, heightMm);
+                return heightMm;
+            }
+        }
+    } catch (err) {
+        console.warn(`Gagal membaca tinggi kertas printer "${printerName}":`, err.message);
+    }
+    return isThermalReceiptPrinter(printerName) ? 297 : null;
+}
+
+function findMatchingPdfDictEnd(src, startIndex) {
+    let depth = 0;
+    let i = startIndex;
+    while (i < src.length - 1) {
+        const two = src.slice(i, i + 2);
+        if (two === '<<') {
+            depth++;
+            i += 2;
+        } else if (two === '>>') {
+            depth--;
+            i += 2;
+            if (depth === 0) return i;
+        } else if (src[i] === '(') {
+            // Skip PDF literal string
+            i++;
+            let parenDepth = 1;
+            while (i < src.length && parenDepth > 0) {
+                if (src[i] === '\\') {
+                    i += 2;
+                } else {
+                    if (src[i] === '(') parenDepth++;
+                    else if (src[i] === ')') parenDepth--;
+                    i++;
+                }
+            }
+        } else {
+            i++;
+        }
+    }
+    return -1;
+}
+
+/**
+ * Untuk printer struk thermal (mis. EPSON TM-T82 Roll Paper 80 x 297 mm),
+ * SumatraPDF memusatkan halaman PDF pendek secara vertikal sehingga muncul ruang
+ * kosong besar di atas struk. Fungsi ini memakai PDF incremental update
+ * (ISO 32000-1) untuk memperpanjang tinggi kanvas ke tinggi kertas driver dan
+ * menempelkan konten asli (vektor utuh) tepat di bagian atas halaman.
+ */
+function alignSinglePageReceiptPdfToTop(pdfPath, targetHeightMm) {
+    if (!targetHeightMm || !Number.isFinite(targetHeightMm)) return false;
+
+    const origBuf = fs.readFileSync(pdfPath);
+    const src = origBuf.toString('latin1');
+
+    // Hanya proses PDF 1 halaman dengan tabel xref klasik
+    if (!/\/Type\s*\/Pages\b[\s\S]*?\/Count\s+1\b/.test(src)) return false;
+    const trailerMatch = src.match(/trailer\s*<<([\s\S]*?)>>\s*startxref\s+(\d+)\s*%%EOF\s*$/);
+    if (!trailerMatch) return false;
+
+    const trailerBody = trailerMatch[1];
+    const prevXref = Number(trailerMatch[2]);
+    const sizeMatch = trailerBody.match(/\/Size\s+(\d+)/);
+    const rootMatch = trailerBody.match(/\/Root\s+(\d+\s+\d+\s+R)/);
+    const infoMatch = trailerBody.match(/\/Info\s+(\d+\s+\d+\s+R)/);
+    if (!sizeMatch || !rootMatch || !Number.isFinite(prevXref)) return false;
+
+    const prevSize = Number(sizeMatch[1]);
+    const rootRef = rootMatch[1];
+    const infoRef = infoMatch ? infoMatch[1] : null;
+
+    // Cari objek /Type /Page
+    const pageObjRegex = /(\d+)\s+(\d+)\s+obj\s*<</g;
+    let pageMatch = null;
+    let pageDictEnd = -1;
+    let m;
+    while ((m = pageObjRegex.exec(src)) !== null) {
+        const dictStart = m.index + m[0].length - 2;
+        const dictEnd = findMatchingPdfDictEnd(src, dictStart);
+        if (dictEnd === -1) continue;
+        const dictText = src.slice(dictStart, dictEnd);
+        if (/\/Type\s*\/Page(?![a-zA-Z])/.test(dictText)) {
+            pageMatch = { objNum: Number(m[1]), genNum: Number(m[2]), dictText };
+            pageDictEnd = dictEnd;
+            break;
+        }
+    }
+    if (!pageMatch || pageDictEnd === -1) return false;
+
+    const mbMatch = pageMatch.dictText.match(/\/MediaBox\s*\[\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*\]/);
+    if (!mbMatch) return false;
+
+    const x0 = parseFloat(mbMatch[1]);
+    const y0 = parseFloat(mbMatch[2]);
+    const x1 = parseFloat(mbMatch[3]);
+    const y1 = parseFloat(mbMatch[4]);
+    const widthPt = x1 - x0;
+    const heightPt = y1 - y0;
+
+    // Sisakan 1 mm margin aman agar tidak memicu halaman ke-2 kosong akibat pembulatan
+    const maxReceiptWidthPt = (85 * 72) / 25.4;
+    const targetHeightPt = ((targetHeightMm - 1) * 72) / 25.4;
+    if (widthPt > maxReceiptWidthPt || heightPt >= targetHeightPt - 14) {
+        return false;
+    }
+
+    const contentsSingle = pageMatch.dictText.match(/\/Contents\s+(\d+\s+\d+\s+R)/);
+    const contentsArray = pageMatch.dictText.match(/\/Contents\s*\[([^\]]+)\]/);
+    if (!contentsSingle && !contentsArray) return false;
+
+    const origContents = contentsSingle ? contentsSingle[1] : contentsArray[1].trim();
+    const dyPt = targetHeightPt - heightPt;
+    const newY1 = y0 + targetHeightPt;
+    const newMediaBox = `/MediaBox [${x0} ${y0} ${x1} ${newY1.toFixed(2)}]`;
+
+    const preObjNum = prevSize;
+    const postObjNum = prevSize + 1;
+    const newSize = prevSize + 2;
+
+    let updatedDict = pageMatch.dictText.replace(
+        /\/MediaBox\s*\[[^\]]+\]/,
+        newMediaBox
+    );
+    if (/\/CropBox\s*\[[^\]]+\]/.test(updatedDict)) {
+        updatedDict = updatedDict.replace(
+            /\/CropBox\s*\[[^\]]+\]/,
+            `/CropBox [${x0} ${y0} ${x1} ${newY1.toFixed(2)}]`
+        );
+    }
+    if (contentsSingle) {
+        updatedDict = updatedDict.replace(
+            /\/Contents\s+\d+\s+\d+\s+R/,
+            `/Contents [${preObjNum} 0 R ${origContents} ${postObjNum} 0 R]`
+        );
+    } else {
+        updatedDict = updatedDict.replace(
+            /\/Contents\s*\[[^\]]+\]/,
+            `/Contents [${preObjNum} 0 R ${origContents} ${postObjNum} 0 R]`
+        );
+    }
+
+    const preStream = `q\n1 0 0 1 0 ${dyPt.toFixed(3)} cm\n`;
+    const postStream = `\nQ\n`;
+
+    const chunks = [];
+    let offset = origBuf.length;
+    if (origBuf[origBuf.length - 1] !== 0x0a) {
+        chunks.push(Buffer.from('\n', 'latin1'));
+        offset += 1;
+    }
+
+    const appendChunk = (text) => {
+        const buf = Buffer.from(text, 'latin1');
+        const start = offset;
+        chunks.push(buf);
+        offset += buf.length;
+        return start;
+    };
+
+    const pageOffset = appendChunk(
+        `${pageMatch.objNum} ${pageMatch.genNum} obj\n${updatedDict}\nendobj\n`
+    );
+    const preOffset = appendChunk(
+        `${preObjNum} 0 obj\n<</Length ${Buffer.byteLength(preStream, 'latin1')}>>\nstream\n${preStream}endstream\nendobj\n`
+    );
+    const postOffset = appendChunk(
+        `${postObjNum} 0 obj\n<</Length ${Buffer.byteLength(postStream, 'latin1')}>>\nstream\n${postStream}endstream\nendobj\n`
+    );
+
+    const xrefEntry = (off) => `${String(off).padStart(10, '0')} 00000 n \n`;
+    const newXrefOffset = offset;
+    const xrefParts = [
+        `xref\n`,
+        `${pageMatch.objNum} 1\n`,
+        xrefEntry(pageOffset),
+        `${preObjNum} 2\n`,
+        xrefEntry(preOffset),
+        xrefEntry(postOffset),
+        `trailer\n<< /Size ${newSize} /Root ${rootRef}${infoRef ? ` /Info ${infoRef}` : ''} /Prev ${prevXref} >>\n`,
+        `startxref\n${newXrefOffset}\n%%EOF\n`
+    ];
+    appendChunk(xrefParts.join(''));
+
+    fs.writeFileSync(pdfPath, Buffer.concat([origBuf, ...chunks]));
+    console.log(
+        `[ThermalTopAlign] Struk ${((widthPt * 25.4) / 72).toFixed(1)}x${((heightPt * 25.4) / 72).toFixed(1)}mm ` +
+        `ditempel rata atas pada kanvas ${((targetHeightPt * 25.4) / 72).toFixed(1)}mm (geser atas +${((dyPt * 25.4) / 72).toFixed(1)}mm)`
+    );
+    return true;
+}
+
+const VALID_PRINT_SCALES = new Set(['noscale', 'shrink', 'fit']);
+
+async function printPdf(pdfPath, printerName, orientation, scale) {
     if (process.platform === 'darwin') {
         const args = [];
         if (printerName) args.push('-d', printerName);
@@ -312,6 +530,9 @@ async function printPdf(pdfPath, printerName, orientation) {
     const options = {};
     if (printerName) options.printer = printerName;
     if (orientation) options.orientation = orientation;
+    if (scale && VALID_PRINT_SCALES.has(String(scale).toLowerCase())) {
+        options.scale = String(scale).toLowerCase();
+    }
     return ptp.print(pdfPath, options);
 }
 
@@ -477,7 +698,7 @@ app.get('/printers', async (req, res) => {
 
 // Print URL or HTML
 app.post('/print', async (req, res) => {
-    const { url, html, printerName, orientation, purpose } = req.body;
+    const { url, html, printerName, orientation, purpose, scale } = req.body;
     const requestedPurpose = typeof purpose === 'string' && purpose.trim()
         ? purpose.trim().toLowerCase()
         : 'bukti_pendaftaran';
@@ -590,8 +811,26 @@ app.post('/print', async (req, res) => {
             return res.json({ success: true, message: `Berhasil disimpan ke Desktop (${testFileName}) untuk pengujian.` });
         }
 
+        // Untuk printer struk thermal (mis. EPSON TM-T82), cegah SumatraPDF memusatkan
+        // PDF pendek secara vertikal di tengah kertas 80 x 297 mm, dan gunakan mode 'shrink'
+        // agar SumatraPDF menghormati area cetak kiri (OriginWidth) tanpa memotong huruf
+        // pertama (karena lebar PDF 72mm <= area cetak 72.07mm, skala tetap 100% utuh).
+        let effectiveScale = scale;
+        if (isThermalReceiptPrinter(effectivePrinterName)) {
+            try {
+                const paperHeightMm = await getPrinterPaperHeightMm(effectivePrinterName);
+                alignSinglePageReceiptPdfToTop(tempPdfPath, paperHeightMm);
+                if (String(scale || '').toLowerCase() === 'noscale') {
+                    effectiveScale = 'shrink';
+                    console.log('[ThermalTopAlign] Mode cetak disesuaikan dari noscale -> shrink agar margin kiri tidak terpotong (skala tetap ~100%).');
+                }
+            } catch (alignErr) {
+                console.warn('[ThermalTopAlign] Gagal menyelaraskan PDF ke atas, lanjut cetak normal:', alignErr.message);
+            }
+        }
+
         // Kirim ke printer menggunakan CUPS di macOS, atau pdf-to-printer di Windows.
-        const printResult = await printPdf(tempPdfPath, effectivePrinterName, effectiveOrientation);
+        const printResult = await printPdf(tempPdfPath, effectivePrinterName, effectiveOrientation, effectiveScale);
         if (printResult?.stdout) console.log(`Print queue: ${printResult.stdout.trim()}`);
         isPrintedOrSaved = true;
 
